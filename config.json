@@ -2,5 +2,7 @@
   "overlay_enabled": true,
   "overlay_size": 340,
   "poll_interval_ms": 2000,
-  "video_source": "auto"
+  "video_source": "auto",
+  "renderer": "sprites",
+  "live2d_model": "hiyori"
 }

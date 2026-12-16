@@ -1,6 +1,6 @@
 name: waifu-sprites
-version: 3.2.0
-description: "Video-based AI companion with dashboard — live agent states, emotions, overlay and manual controls"
+version: 3.3.0
+description: "AI companion with dashboard — video sprites or Live2D renderer, live agent states, emotions, overlay and manual controls"
 author: "WaifuAI"
 requires_hermes: ">=0.13"
 provides_hooks:
@@ -35,3 +35,11 @@ config_schema:
     type: string
     default: auto
     title: Clip source (auto, cdn, local)
+  renderer:
+    type: string
+    default: sprites
+    title: Renderer (sprites, live2d)
+  live2d_model:
+    type: string
+    default: hiyori
+    title: Live2D model id (see dashboard/assets.json)

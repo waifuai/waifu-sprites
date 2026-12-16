@@ -29,6 +29,8 @@ DEFAULT_CONFIG = {
     "overlay_size": 320,
     "poll_interval_ms": 2000,
     "video_source": "auto",  # auto | cdn | local
+    "renderer": "sprites",  # sprites | live2d
+    "live2d_model": "hiyori",
 }
 
 

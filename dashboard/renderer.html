@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://cdn.jsdelivr.net http://127.0.0.1:* http://localhost:* 'self' 'unsafe-eval'; connect-src https://cdn.jsdelivr.net; img-src https://cdn.jsdelivr.net data: blob:; style-src 'self' http://127.0.0.1:* http://localhost:*; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Waifu renderer</title>
+  <link rel="stylesheet" href="renderer.css">
+</head>
+<body>
+  <div id="stage" aria-label="Live2D character"></div>
+  <p id="status" role="status">Waiting for the display…</p>
+  <script src="renderer.js"></script>
+</body>
+</html>

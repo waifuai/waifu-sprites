@@ -10,13 +10,21 @@
  * downloading never shows a blank frame. Emotions play the detected clip
  * directly — the sprite's appearance always matches the reported state.
  *
+ * Two renderers share this tab, the overlay, and the state feed:
+ * "sprites" (the video player above) and "live2d" (a pinned-CDN PixiJS
+ * Live2D model in a sandboxed iframe, see renderer.js / assets.json).
+ * The renderer setting picks one; both are driven by the same /status
+ * poll, so switching renderer needs no backend or hook changes.
+ *
  * Clips come from a pinned commit of the sprite set hosted on jsDelivr by
  * default; clips placed in the plugin's videos/ (or docs/videos/) directory
  * are served by the plugin backend and can be used instead via the
  * video_source setting. Each clip is downloaded at most once per session
  * (blob cache) and only one download is ever in flight — a new request
  * supersedes the previous one. The only third-party network traffic is the
- * clip CDN, and the session token is never sent to it. There is no telemetry.
+ * clip CDN (sprites mode) or the pinned Live2D scripts/models/thumbnails
+ * (live2d mode), and the session token is never sent to either. There is
+ * no telemetry.
  */
 (function () {
   'use strict';
@@ -34,6 +42,17 @@
 
   // Pinned jsDelivr commit of the sprite clip set.
   var CDN_BASE = 'https://cdn.jsdelivr.net/gh/waifuai/waifuai.github.io@bfad073b3eec84f12d2d04c98de065e746ff7da2/waifu-sprites/videos/';
+
+  // Directory this script was served from; the Live2D renderer page and its
+  // assets.json catalog sit beside waifu.js in dashboard/.
+  var ASSET_BASE = (function () {
+    try {
+      if (document.currentScript && document.currentScript.src) {
+        return new URL('./', document.currentScript.src).href;
+      }
+    } catch (e) { /* fall through to the API mount */ }
+    return API + '/';
+  }());
 
   // ── States and emotions ──────────────────────────────────────────
   // Clips are numbered: 1..12 for states, e1..e12 for emotions, most with
@@ -240,6 +259,12 @@
           el.appendChild(videos[1 - front]);
         }
       },
+      unmount: function () {
+        container = null;
+        videos.forEach(function (v) {
+          if (v.parentNode) v.parentNode.removeChild(v);
+        });
+      },
       setSource: function (s) {
         source = s === 'local' ? 'local' : 'cdn';
         // Replay the current clip through the new source.
@@ -259,6 +284,181 @@
         videos.forEach(function (v) { v.pause(); v.removeAttribute('src'); v.load(); });
         clipCache.forEach(function (url) { URL.revokeObjectURL(url); });
         clipCache.clear();
+      },
+    };
+  }
+
+  // ── Live2D renderer ──────────────────────────────────────────────
+  // Alternative display engine with the same input as the video player:
+  // setActivity(state, emotionKey) from the /status poll. The character
+  // itself renders in renderer.html inside a sandboxed (allow-scripts
+  // only), opaque-origin iframe; this host page never loads third-party
+  // scripts and only allowlisted visual enums cross into the iframe.
+  // Sprites states/emotions are mapped onto the renderer's vocabulary
+  // (calculating/fixing have no Live2D equivalent and read as "working";
+  // the e-key emotions map to the renderer's emotion names).
+
+  var LIVE2D_STATE = {
+    idle: 'idle', listening: 'listening', speaking: 'speaking',
+    thinking: 'thinking', typing: 'typing', searching: 'searching',
+    calculating: 'working', fixing: 'working', success: 'success',
+    error: 'error', alert: 'thinking', sleeping: 'sleeping',
+  };
+
+  var LIVE2D_EMOTION = {
+    e1: 'happy', e2: 'amused', e3: 'empathetic', e4: 'curious',
+    e5: 'confused', e6: 'surprised', e7: 'embarrassed', e8: 'confident',
+    e9: 'annoyed', e10: 'overwhelmed', e11: 'determined', e12: 'affectionate',
+  };
+
+  function createLive2d(onChange) {
+    var wrapper = document.createElement('div');
+    wrapper.className = 'waifu-sprites-live2d';
+    // Drag handle above the iframe: pointer events inside the sandboxed
+    // iframe cannot reach the overlay's drag logic, so the floating
+    // overlay is moved by this bar (events here bubble to the overlay).
+    var bar = document.createElement('div');
+    bar.className = 'waifu-sprites-live2d-bar';
+    bar.setAttribute('aria-hidden', 'true');
+    bar.textContent = '\u280f';
+    wrapper.appendChild(bar);
+
+    var frame = null;
+    var catalog = null;
+    var catalogPromise = null;
+    var channel = '';
+    var modelId = 'hiyori';
+    var zoom = 100;
+    var mountedEl = null;
+    var lastState = 'idle';
+    var lastEmotion = '';
+
+    function send(type, data) {
+      if (frame && frame.contentWindow) {
+        frame.contentWindow.postMessage(
+          Object.assign({ source: 'waifu-host', channel: channel, type: type }, data || {}), '*');
+      }
+    }
+
+    function selected() {
+      return catalog && catalog.models.find(function (m) { return m.id === modelId; });
+    }
+
+    function receive(event) {
+      var data = event.data;
+      if (!frame || event.source !== frame.contentWindow || event.origin !== 'null' ||
+          !data || data.source !== 'waifu-renderer' || data.channel !== channel) return;
+      if (data.type === 'status' && typeof data.text === 'string') {
+        onChange({ live2dStatus: data.text.slice(0, 200) });
+      } else if (data.type === 'loading') {
+        onChange({ live2dReady: false, live2dStatus: 'Loading ' + ((selected() || {}).name || '') + '…' });
+      } else if (data.type === 'ready' && data.id === modelId) {
+        var model = selected();
+        var allowed = model ? model.expressions.map(function (e) { return e.name; }) : [];
+        onChange({
+          live2dReady: true, live2dStatus: 'Ready',
+          expressions: (data.expressions || []).filter(function (n) { return allowed.indexOf(n) >= 0; }),
+          motions: data.motions || [],
+        });
+      } else if (data.type === 'error') {
+        onChange({ live2dReady: false, live2dStatus: String(data.text || 'Display unavailable').slice(0, 180) });
+      } else if (data.type === 'zoom' && Number.isFinite(data.zoom)) {
+        zoom = Math.max(5, Math.min(200, data.zoom));
+        onChange({ live2dZoom: zoom });
+      } else if (data.type === 'expression' && typeof data.expression === 'string') {
+        onChange({ live2dExpression: data.expression });
+      }
+    }
+
+    function resetFrame() {
+      if (!catalog || !selected()) return;
+      if (frame) frame.remove();
+      channel = (crypto.randomUUID ? crypto.randomUUID()
+        : 'ch-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));
+      frame = document.createElement('iframe');
+      frame.className = 'waifu-sprites-live2d-frame';
+      frame.title = 'Waifu Live2D display';
+      frame.setAttribute('sandbox', 'allow-scripts');
+      frame.setAttribute('referrerpolicy', 'no-referrer');
+      frame.setAttribute('credentialless', '');
+      frame.src = new URL('renderer.html', ASSET_BASE).href;
+      frame.addEventListener('load', function () {
+        send('init', { scripts: catalog.scripts, model: selected() });
+        send('zoom', { zoom: zoom });
+        send('activity', { state: lastState, emotion: lastEmotion, force: true });
+      });
+      wrapper.appendChild(frame);
+      onChange({ live2dReady: false, expressions: [], motions: [], live2dExpression: '' });
+    }
+
+    function loadCatalog() {
+      if (catalogPromise) return catalogPromise;
+      catalogPromise = fetch(new URL('assets.json', ASSET_BASE).href, { credentials: 'omit', cache: 'no-store' })
+        .then(function (r) {
+          if (!r.ok) throw new Error('Live2D catalog unavailable');
+          return r.json();
+        })
+        .then(function (cat) {
+          if (!cat || cat.schema !== 1 || !Array.isArray(cat.models) ||
+              !cat.models.length || !Array.isArray(cat.scripts)) {
+            throw new Error('Invalid Live2D catalog');
+          }
+          catalog = cat;
+          if (!cat.models.some(function (m) { return m.id === modelId; })) modelId = cat.defaultId;
+          onChange({ live2dCatalog: cat, live2dStatus: 'Starting display…' });
+          if (mountedEl) resetFrame();
+          return cat;
+        })
+        .catch(function (err) { onChange({ live2dStatus: err.message }); });
+      return catalogPromise;
+    }
+    loadCatalog();
+
+    window.addEventListener('message', receive);
+
+    return {
+      mount: function (el) {
+        mountedEl = el;
+        if (wrapper.parentNode !== el) el.appendChild(wrapper);
+        if (catalog && !frame) resetFrame();
+        send('visible', { visible: true });
+      },
+      unmount: function () {
+        send('visible', { visible: false });
+        if (wrapper.parentNode) wrapper.parentNode.removeChild(wrapper);
+        mountedEl = null;
+      },
+      pause: function () { send('visible', { visible: false }); },
+      setModel: function (id) {
+        if (catalog && !catalog.models.some(function (m) { return m.id === id; })) return;
+        modelId = id;
+        onChange({ live2dModel: id, live2dReady: false, live2dStatus: 'Loading ' + id + '…' });
+        if (!catalog) { loadCatalog(); return; }
+        if (frame) send('model', { model: selected() });
+        else if (mountedEl) resetFrame();
+      },
+      setActivity: function (state, emotionKey) {
+        lastState = LIVE2D_STATE[state] || 'idle';
+        lastEmotion = emotionKey ? (LIVE2D_EMOTION[emotionKey] || '') : '';
+        send('activity', { state: lastState, emotion: lastEmotion });
+      },
+      setZoom: function (value) {
+        zoom = Math.max(5, Math.min(200, value));
+        send('zoom', { zoom: zoom });
+        onChange({ live2dZoom: zoom });
+      },
+      resetView: function () {
+        zoom = 100;
+        send('reset');
+        onChange({ live2dZoom: zoom });
+      },
+      reload: function () { if (catalog) resetFrame(); },
+      setExpression: function (name) { send('expression', { expression: name }); },
+      setMotion: function (group, index) { send('motion', { group: group, index: index }); },
+      destroy: function () {
+        window.removeEventListener('message', receive);
+        if (frame) frame.remove();
+        if (wrapper.parentNode) wrapper.parentNode.removeChild(wrapper);
       },
     };
   }
@@ -345,26 +545,77 @@
   // ── Dashboard tab component ──────────────────────────────────────
 
   function WaifuTab() {
-    var state = React.useState({ status: null, config: null, error: null });
+    var state = React.useState({
+      status: null, config: null, error: null,
+      live2dCatalog: null, live2dModel: 'hiyori', live2dStatus: '',
+      live2dReady: false, live2dZoom: 100, live2dExpression: '',
+      expressions: [], motions: [],
+    });
     var status = state[0].status;
     var config = state[0].config;
     var error = state[0].error;
     var setState = state[1];
 
+    var searchState = React.useState('');
+    var modelSearch = searchState[0];
+    var setModelSearch = searchState[1];
+
     var stageRef = React.useRef(null);
     var playerRef = React.useRef(null);
+    var live2dRef = React.useRef(null);
     var overlayRef = React.useRef(null);
     var cfgRef = React.useRef(null);
+    var rendererRef = React.useRef('sprites');
+    var containerRef = React.useRef(null);
+    var statusRef = React.useRef(null);
     cfgRef.current = config;
 
-    // One-time engine setup: player, overlay, clip source, first clip.
+    // The active display engine (video player or Live2D iframe) owns the
+    // tab stage / overlay stage; the inactive one is detached and paused.
+    function mountActive(el) {
+      containerRef.current = el || null;
+      var active = rendererRef.current === 'live2d' ? live2dRef.current : playerRef.current;
+      var other = rendererRef.current === 'live2d' ? playerRef.current : live2dRef.current;
+      if (other && other.unmount) other.unmount();
+      if (active && el) active.mount(el);
+    }
+
+    function pauseDisplays() {
+      if (playerRef.current) playerRef.current.pause();
+      if (live2dRef.current) live2dRef.current.pause();
+    }
+
+    // Drive whichever renderer is active from a backend status payload.
+    function driveDisplay(s) {
+      statusRef.current = s || null;
+      if (!s) return;
+      if (rendererRef.current === 'live2d' && live2dRef.current) {
+        live2dRef.current.setActivity(s.state || 'idle', s.emotion || '');
+        return;
+      }
+      var player = playerRef.current;
+      if (!player) return;
+      if (s.emotion) {
+        if (!player.setEmotion(s.emotion)) player.setState(s.state || 'idle');
+      } else if (s.state) {
+        player.setState(s.state);
+      }
+    }
+
+    // One-time engine setup: players, overlay, clip source, first clip.
     React.useEffect(function () {
       var player = createPlayer(function () {});
       playerRef.current = player;
+      var live2d = createLive2d(function (patch) {
+        setState(function (s) { return Object.assign({}, s, patch); });
+      });
+      live2dRef.current = live2d;
 
       var overlay = null;
       apiGet('/config').then(function (cfg) {
         setState(function (s) { return Object.assign({}, s, { config: cfg }); });
+        rendererRef.current = (cfg && cfg.renderer === 'live2d') ? 'live2d' : 'sprites';
+        if (cfg && cfg.live2d_model) live2d.setModel(cfg.live2d_model);
         applyOverlay(cfg);
         resolveSource(cfg);
       }).catch(function () {
@@ -380,9 +631,9 @@
           });
           overlayRef.current = overlay;
           overlay.applySize();
-          player.mount(overlay.stage);
+          mountActive(overlay.stage);
         } else if (!enabled && overlay) {
-          player.pause();
+          pauseDisplays();
           overlay.destroy();
           overlay = null;
           overlayRef.current = null;
@@ -390,6 +641,11 @@
       }
 
       function resolveSource(cfg) {
+        if (rendererRef.current === 'live2d') {
+          if (!containerRef.current) mountActive(stageRef.current);
+          live2d.setActivity('idle', '');
+          return;
+        }
         var mode = (cfg && cfg.video_source) || 'auto';
         if (mode === 'cdn') {
           player.setSource('cdn');
@@ -409,8 +665,10 @@
 
       return function cleanup() {
         player.destroy();
+        live2d.destroy();
         if (overlay) overlay.destroy();
         playerRef.current = null;
+        live2dRef.current = null;
         overlayRef.current = null;
       };
     }, []);
@@ -429,13 +687,11 @@
           // The same state persists across polls; only re-drive the player
           // when the reported state/emotion actually changes.
           var sig = (s.emotion || '') + '>' + (s.state || '');
-          if (player && sig !== applied) {
+          if (!player && rendererRef.current !== 'live2d') {
+            // Neither engine ready yet; keep the signature unapplied.
+          } else if (sig !== applied) {
             applied = sig;
-            if (s.emotion) {
-              if (!player.setEmotion(s.emotion)) player.setState(s.state || 'idle');
-            } else if (s.state) {
-              player.setState(s.state);
-            }
+            driveDisplay(s);
           }
           schedule();
         }).catch(function (err) {
@@ -478,22 +734,38 @@
     function toggleOverlay() {
       var enabled = !(cfgRef.current && cfgRef.current.overlay_enabled !== false);
       saveConfig({ overlay_enabled: enabled }).then(function (cfg) {
-        var player = playerRef.current;
-        if (!player) return;
-        if (cfg && cfg.overlay_enabled === false) {
+        if (!cfg) return;
+        if (cfg.overlay_enabled === false) {
           if (overlayRef.current) {
-            player.pause();
+            pauseDisplays();
             overlayRef.current.destroy();
             overlayRef.current = null;
           }
-          player.mount(stageRef.current);
-        } else if (cfg) {
-          var overlay = createOverlay(player, function () { return cfg.overlay_size; });
+          mountActive(stageRef.current);
+        } else {
+          var overlay = createOverlay(playerRef.current, function () { return cfg.overlay_size; });
           overlayRef.current = overlay;
           overlay.applySize();
-          player.mount(overlay.stage);
+          mountActive(overlay.stage);
         }
       });
+    }
+
+    function setRenderer(mode) {
+      rendererRef.current = mode;
+      saveConfig({ renderer: mode }).then(function () {
+        var target = containerRef.current ||
+          (overlayRef.current && overlayRef.current.stage) || stageRef.current;
+        mountActive(target);
+        if (statusRef.current) driveDisplay(statusRef.current);
+        else if (mode === 'live2d' && live2dRef.current) live2dRef.current.setActivity('idle', '');
+        else if (playerRef.current) playerRef.current.setState('idle');
+      });
+    }
+
+    function pickModel(id) {
+      if (live2dRef.current) live2dRef.current.setModel(id);
+      saveConfig({ live2d_model: id });
     }
 
     function setManual(body) {
@@ -528,6 +800,99 @@
     });
 
     var overlayOn = config ? config.overlay_enabled !== false : true;
+    var renderer = (config && config.renderer === 'live2d') ? 'live2d' : 'sprites';
+    var live2dModels = state[0].live2dCatalog ? state[0].live2dCatalog.models : [];
+    var currentModel = state[0].live2dModel || (config && config.live2d_model) || 'hiyori';
+    var visibleModels = live2dModels.filter(function (m) {
+      return !modelSearch || m.name.toLowerCase().indexOf(modelSearch.toLowerCase()) >= 0;
+    });
+
+    var live2dSection = renderer === 'live2d' ? h('div', { className: 'waifu-sprites-section' },
+      h('div', { className: 'waifu-sprites-section-title' }, 'Live2D model'),
+      h('div', { className: 'waifu-sprites-note waifu-sprites-live2d-status' },
+        state[0].live2dStatus || 'Loading model catalog…'),
+      h('div', { className: 'waifu-sprites-settings' },
+        h('label', { className: 'waifu-sprites-setting' },
+          'Search ',
+          h('input', {
+            type: 'search', value: modelSearch, placeholder: 'Search models',
+            onChange: function (e) { setModelSearch(e.target.value); },
+          })
+        ),
+        h('label', { className: 'waifu-sprites-setting' },
+          'Zoom ',
+          h('input', {
+            type: 'range', min: 5, max: 200, step: 5, value: state[0].live2dZoom,
+            onChange: function (e) {
+              if (live2dRef.current) live2dRef.current.setZoom(parseInt(e.target.value, 10));
+            },
+          }),
+          h('span', { className: 'waifu-sprites-value' }, state[0].live2dZoom, '%')
+        ),
+        h('label', { className: 'waifu-sprites-setting' },
+          'Expression ',
+          h('select', {
+            value: state[0].live2dExpression,
+            disabled: !state[0].live2dReady || !state[0].expressions.length,
+            onChange: function (e) {
+              if (live2dRef.current) live2dRef.current.setExpression(e.target.value);
+            },
+          },
+            h('option', { value: '' }, state[0].expressions.length ? 'Default expression' : 'No expression files'),
+            state[0].expressions.map(function (name) {
+              return h('option', { key: name, value: name }, name);
+            })
+          )
+        ),
+        h('label', { className: 'waifu-sprites-setting' },
+          'Motion ',
+          h('select', {
+            value: '',
+            disabled: !state[0].live2dReady || !state[0].motions.length,
+            onChange: function (e) {
+              var item = state[0].motions[parseInt(e.target.value, 10)];
+              if (item && live2dRef.current) live2dRef.current.setMotion(item.group, item.index);
+              e.target.value = '';
+            },
+          },
+            h('option', { value: '' }, state[0].motions.length ? 'Play a motion…' : 'No motions'),
+            state[0].motions.map(function (motion, i) {
+              return h('option', { key: i, value: String(i) },
+                (motion.group || 'Default group') + ' · ' + (motion.index + 1));
+            })
+          )
+        ),
+        h('button', {
+          className: 'waifu-sprites-chip',
+          onClick: function () { if (live2dRef.current) live2dRef.current.reload(); },
+        }, 'Reload display'),
+        h('button', {
+          className: 'waifu-sprites-chip',
+          onClick: function () { if (live2dRef.current) live2dRef.current.resetView(); },
+        }, 'Reset view')
+      ),
+      h('div', { className: 'waifu-sprites-models' },
+        visibleModels.map(function (m) {
+          return h('button', {
+            key: m.id,
+            className: 'waifu-sprites-model-card' + (m.id === currentModel ? ' waifu-sprites-active' : ''),
+            title: m.name,
+            onClick: function () { pickModel(m.id); },
+          },
+            h('img', {
+              src: m.image, alt: '', loading: 'lazy',
+              referrerPolicy: 'no-referrer', crossOrigin: 'anonymous',
+              onError: function (e) { e.currentTarget.hidden = true; },
+            }),
+            h('span', null, m.name)
+          );
+        }),
+        visibleModels.length ? null : h('div', { className: 'waifu-sprites-note' },
+          live2dModels.length ? 'No models match your search.' : 'Loading model catalog…')
+      ),
+      h('div', { className: 'waifu-sprites-note' },
+        live2dModels.length + ' pinned CDN models · scroll on the character to zoom · drag it to move')
+    ) : null;
 
     return h('div', { className: 'waifu-sprites-tab' },
       h('div', { className: 'waifu-sprites-header' },
@@ -542,7 +907,9 @@
         })
       ),
       overlayOn ? h('div', { className: 'waifu-sprites-note' },
-        'The sprite floats above the dashboard — drag it anywhere. Uncheck the overlay to dock it here.') : null,
+        renderer === 'live2d'
+          ? 'The companion floats above the dashboard — drag it by the bar above the character. Uncheck the overlay to dock it here.'
+          : 'The sprite floats above the dashboard — drag it anywhere. Uncheck the overlay to dock it here.') : null,
       h('div', { className: 'waifu-sprites-section' },
         h('div', { className: 'waifu-sprites-section-title' }, 'States'),
         h('div', { className: 'waifu-sprites-chips' }, stateButtons)
@@ -586,6 +953,16 @@
             )
           ),
           h('label', { className: 'waifu-sprites-setting' },
+            'Renderer ',
+            h('select', {
+              value: renderer,
+              onChange: function (e) { setRenderer(e.target.value); },
+            },
+              h('option', { value: 'sprites' }, 'Sprites (video)'),
+              h('option', { value: 'live2d' }, 'Live2D')
+            )
+          ),
+          renderer === 'sprites' ? h('label', { className: 'waifu-sprites-setting' },
             'Clips ',
             h('select', {
               value: (config && config.video_source) || 'auto',
@@ -607,9 +984,10 @@
               h('option', { value: 'cdn' }, 'CDN (pinned)'),
               h('option', { value: 'local' }, 'Local videos/ only')
             )
-          )
+          ) : null
         )
-      )
+      ),
+      live2dSection
     );
   }
 
